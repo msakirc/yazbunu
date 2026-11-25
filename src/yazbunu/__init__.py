@@ -12,11 +12,13 @@ Usage:
 import logging
 import logging.handlers
 import os
+import shutil
 import sys
+import time
 
 from yazbunu.formatter import YazFormatter
 
-__all__ = ["get_logger", "init_logging", "YazFormatter"]
+__all__ = ["get_logger", "init_logging", "safe_rotator", "YazFormatter"]
 
 _project_prefix: str = ""
 _initialized_projects: set[str] = set()
@@ -42,10 +44,13 @@ class _ContextLogger:
         self._log = logging.getLogger(name)
         self.name = name
 
-    def _emit(self, level: int, msg: str, args: tuple, ctx: dict):
+    def _emit(self, level: int, msg: str, args: tuple, ctx: dict, exc_info=None):
+        # Must be called directly from a public level method (here or on
+        # _BoundLogger): stacklevel=3 skips _emit and that method, so the
+        # record's funcName/lineno/pathname name the user's call site.
         safe = {k: v for k, v in ctx.items() if k not in _RESERVED}
         extra = {**safe, "_yaz_extra": safe}
-        self._log.log(level, msg, *args, extra=extra)
+        self._log.log(level, msg, *args, extra=extra, exc_info=exc_info, stacklevel=3)
 
     def debug(self, msg: str, *args, **ctx):
         self._emit(logging.DEBUG, msg, args, ctx)
@@ -63,9 +68,7 @@ class _ContextLogger:
         self._emit(logging.CRITICAL, msg, args, ctx)
 
     def exception(self, msg: str, *args, **ctx):
-        safe = {k: v for k, v in ctx.items() if k not in _RESERVED}
-        extra = {**safe, "_yaz_extra": safe}
-        self._log.exception(msg, *args, extra=extra)
+        self._emit(logging.ERROR, msg, args, ctx, exc_info=True)
 
     def bind(self, **ctx) -> "_BoundLogger":
         return _BoundLogger(self, ctx)
@@ -81,12 +84,15 @@ class _BoundLogger:
     def _merge(self, ctx: dict) -> dict:
         return {**self._bound, **ctx}
 
-    def debug(self, msg, *args, **ctx): self._parent.debug(msg, *args, **self._merge(ctx))
-    def info(self, msg, *args, **ctx): self._parent.info(msg, *args, **self._merge(ctx))
-    def warning(self, msg, *args, **ctx): self._parent.warning(msg, *args, **self._merge(ctx))
-    def error(self, msg, *args, **ctx): self._parent.error(msg, *args, **self._merge(ctx))
-    def critical(self, msg, *args, **ctx): self._parent.critical(msg, *args, **self._merge(ctx))
-    def exception(self, msg, *args, **ctx): self._parent.exception(msg, *args, **self._merge(ctx))
+    # Each calls _emit directly (not the parent's level method) so the call
+    # depth matches _ContextLogger's and stacklevel lands on the caller.
+    def debug(self, msg, *args, **ctx): self._parent._emit(logging.DEBUG, msg, args, self._merge(ctx))
+    def info(self, msg, *args, **ctx): self._parent._emit(logging.INFO, msg, args, self._merge(ctx))
+    def warning(self, msg, *args, **ctx): self._parent._emit(logging.WARNING, msg, args, self._merge(ctx))
+    def error(self, msg, *args, **ctx): self._parent._emit(logging.ERROR, msg, args, self._merge(ctx))
+    def critical(self, msg, *args, **ctx): self._parent._emit(logging.CRITICAL, msg, args, self._merge(ctx))
+    def exception(self, msg, *args, **ctx):
+        self._parent._emit(logging.ERROR, msg, args, self._merge(ctx), exc_info=True)
     def bind(self, **ctx): return _BoundLogger(self._parent, self._merge(ctx))
 
 
@@ -101,6 +107,25 @@ def get_logger(component: str) -> _ContextLogger:
     return _ContextLogger(name)
 
 
+def safe_rotator(source: str, dest: str) -> None:
+    """Rename with retry — survives Dropbox/antivirus holding the file on Windows."""
+    for attempt in range(5):
+        try:
+            if os.path.exists(dest):
+                os.remove(dest)
+            os.rename(source, dest)
+            return
+        except PermissionError:
+            time.sleep(0.1 * (attempt + 1))
+    # Last resort: copy + truncate so logging can continue
+    try:
+        shutil.copy2(source, dest)
+        with open(source, "w"):
+            pass
+    except Exception:
+        pass  # rotation failed — next cycle will retry
+
+
 def init_logging(
     log_dir: str = "./logs",
     project: str = "app",
@@ -108,6 +133,7 @@ def init_logging(
     level: str = "DEBUG",
     max_bytes: int = 50_000_000,
     backup_count: int = 5,
+    package_logs: dict[str, str] | None = None,
 ) -> None:
     """
     Configure logging sinks for a project.
@@ -119,6 +145,10 @@ def init_logging(
         level: Minimum log level.
         max_bytes: Max size per log file before rotation.
         backup_count: Number of rotated backup files to keep.
+        package_logs: Map of logger prefix → JSONL filename for per-package
+            log separation.  e.g. ``{"dallama": "dallama.jsonl"}``.
+            Matched loggers write to their own file and do NOT propagate
+            to the root (project) JSONL.
     """
     global _project_prefix
 
@@ -141,9 +171,45 @@ def init_logging(
         backupCount=backup_count,
         encoding="utf-8",
     )
+    file_handler.rotator = safe_rotator
     file_handler.setLevel(log_level)
     file_handler.setFormatter(YazFormatter())
     root.addHandler(file_handler)
+
+    # Per-package JSONL sinks — each writes to its own file,
+    # does not propagate to the root handler above.
+    # Multiple prefixes can share the same file (e.g. LiteLLM + openai → hallederiz_kadir.jsonl).
+    _file_handlers: dict[str, logging.Handler] = {}
+    _console_handlers: dict[str, logging.Handler] = {}
+    for prefix, filename in (package_logs or {}).items():
+        if filename not in _file_handlers:
+            pkg_path = os.path.join(log_dir, filename)
+            h = logging.handlers.RotatingFileHandler(
+                pkg_path,
+                maxBytes=max_bytes,
+                backupCount=backup_count,
+                encoding="utf-8",
+            )
+            h.rotator = safe_rotator
+            h.setLevel(log_level)
+            h.setFormatter(YazFormatter())
+            _file_handlers[filename] = h
+
+            if console:
+                ch = logging.StreamHandler(sys.stdout)
+                ch.setLevel(log_level)
+                ch.setFormatter(
+                    logging.Formatter("%(asctime)s %(levelname)-8s %(name)s: %(message)s")
+                )
+                _console_handlers[filename] = ch
+
+        pkg_logger = logging.getLogger(prefix)
+        pkg_logger.addHandler(_file_handlers[filename])
+        pkg_logger.propagate = False
+        pkg_logger.setLevel(log_level)
+
+        if console and filename in _console_handlers:
+            pkg_logger.addHandler(_console_handlers[filename])
 
     # Console sink — human-readable
     if console:

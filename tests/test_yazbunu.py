@@ -144,3 +144,69 @@ def test_init_logging_rotation(tmp_path):
     files = list(tmp_path.glob("rottest.jsonl*"))
     assert len(files) >= 2  # at least one backup
 
+
+
+# ─── Call site (fn/ln) ──────────────────────────────────────────────────────
+
+import inspect
+
+
+class _Capture(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records: list[logging.LogRecord] = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+def _capture(log) -> _Capture:
+    h = _Capture()
+    std = logging.getLogger(log.name)
+    std.addHandler(h)
+    std.setLevel(logging.DEBUG)
+    std.propagate = False
+    return h
+
+
+def _assert_call_site(record, func, line):
+    assert (record.pathname, record.funcName, record.lineno) == (__file__, func, line)
+    doc = json.loads(YazFormatter().format(record))
+    if record.levelno >= logging.WARNING:
+        assert (doc["fn"], doc["ln"]) == (func, line)
+
+
+def test_records_point_at_real_call_site():
+    """fn/ln name the caller, not yazbunu's own wrapper (_emit)."""
+    log = get_logger("callsite.plain")
+    cap = _capture(log)
+    here = "test_records_point_at_real_call_site"
+    for name in ("debug", "info", "warning", "error", "critical"):
+        getattr(log, name)("m", task="1"); ln = inspect.currentframe().f_lineno
+        _assert_call_site(cap.records[-1], here, ln)
+        assert cap.records[-1].task == "1"
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        log.exception("failed"); ln = inspect.currentframe().f_lineno
+    rec = cap.records[-1]
+    _assert_call_site(rec, here, ln)
+    assert rec.levelno == logging.ERROR and rec.exc_info[0] is ValueError
+
+
+def test_bound_records_point_at_real_call_site():
+    log = get_logger("callsite.bound")
+    cap = _capture(log)
+    here = "test_bound_records_point_at_real_call_site"
+    bound = log.bind(task="7").bind(mission="m-1")
+    for name in ("debug", "info", "warning", "error", "critical"):
+        getattr(bound, name)("m"); ln = inspect.currentframe().f_lineno
+        _assert_call_site(cap.records[-1], here, ln)
+        assert (cap.records[-1].task, cap.records[-1].mission) == ("7", "m-1")
+    try:
+        raise ValueError("boom")
+    except ValueError:
+        bound.exception("failed"); ln = inspect.currentframe().f_lineno
+    rec = cap.records[-1]
+    _assert_call_site(rec, here, ln)
+    assert rec.exc_info[0] is ValueError

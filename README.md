@@ -69,11 +69,12 @@ Then open `http://localhost:9880` and see everything.
 ### Server
 - **aiohttp** — single optional dependency
 - **Streaming reads** — ring buffer, never loads full files into memory
-- **Token auth** — auto-generated, stored in `~/.yazbunu/auth.json`
-- **`/health`** — liveness + auth URL for process manager integration
+- **Local by default** — binds `127.0.0.1`; a network bind without auth prints a loud warning
+- **Token auth** — auto-generated, stored in `<auth-dir>/auth.json`, constant-time compare
+- **`/health`** — liveness only (never the token) for process manager integration
 - **`/api/stats`** — streaming stats without JSON parsing
 - **`/api/context`** — field-value grep without JSON parsing
-- **QR page** — scan to connect from mobile
+- **Access-link page** — `/auth/qr`, opened on the host, gives the link for your phone
 
 ## Install
 
@@ -142,18 +143,26 @@ after:"5m ago"                        # time filters
 
 ## Integration with Process Managers
 
-yazbunu's `/health` endpoint returns both liveness status and auth info:
+`/health` is unauthenticated, so it reports liveness only:
 
 ```bash
 curl http://localhost:9880/health
-# {"status":"ok","version":"0.2.0","uptime_sec":3600,"token":"abc...","url":"http://...?token=abc..."}
+# {"status":"ok","version":"0.2.2","uptime_sec":3600}
 ```
 
-Your process manager can:
+To reach the viewer from another device (your phone), bind to the network
+**with auth on**:
+
+```bash
+yazbunu-server --log-dir ./logs --host 0.0.0.0 --auth-dir ~/.yazbunu --require-auth
+```
+
+Your process manager, running on the same machine, can:
 1. Health-check yazbunu via `GET /health`
-2. Extract the `url` field
-3. Send it to users (Telegram, Slack, email — whatever)
-4. Users click the link, instantly authenticated
+2. Read the token from `<auth-dir>/auth.json` and build `http://<host>:9880/?token=<token>`
+   (or open `/auth/qr` locally; it answers loopback clients only)
+3. Send the link to users (Telegram, Slack, email — whatever)
+4. Users click the link, instantly authenticated (a cookie keeps them signed in)
 
 ## Architecture
 
@@ -243,16 +252,23 @@ yazbunu-server --log-dir ./logs
 
 ## Surecler ile Entegrasyon
 
-yazbunu'nun `/health` endpointi hem canlilik durumunu hem de baglanti bilgisini dondurur:
+`/health` kimlik dogrulamasi istemez, bu yuzden yalnizca canlilik bilgisi dondurur:
 
 ```bash
 curl http://localhost:9880/health
-# {"status":"ok","version":"0.2.0","token":"abc...","url":"http://...?token=abc..."}
+# {"status":"ok","version":"0.2.2","uptime_sec":3600}
 ```
 
-Surec yoneticiniz (ornegin Yasar Usta):
+Sunucu varsayilan olarak `127.0.0.1`'e baglanir. Telefondan erismek icin aga
+**kimlik dogrulamasi acik** olarak baglayin:
+
+```bash
+yazbunu-server --log-dir ./logs --host 0.0.0.0 --auth-dir ~/.yazbunu --require-auth
+```
+
+Ayni makinedeki surec yoneticiniz (ornegin Yasar Usta):
 1. `GET /health` ile yazbunu'yu kontrol eder
-2. `url` alanini alir
+2. Token'i `<auth-dir>/auth.json` dosyasindan okuyup `http://<host>:9880/?token=<token>` linkini kurar
 3. Telegram/Slack/e-posta ile kullaniciya gonderir
 4. Kullanici linke tiklar, aninda baglanir
 

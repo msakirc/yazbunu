@@ -10,8 +10,10 @@ Usage:
 
 import argparse
 import asyncio
+import ipaddress
 import json
 import os
+import sys
 import time
 from collections import deque
 from pathlib import Path
@@ -26,11 +28,50 @@ from yazbunu.auth import (
     validate_token,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.2.2"
 
 STATIC_DIR = Path(__file__).parent / "static"
 
+DEFAULT_HOST = "127.0.0.1"
+
 _start_time = time.monotonic()
+
+
+def is_loopback_host(host: str) -> bool:
+    """True only for addresses reachable from this machine alone.
+
+    Wildcards (``0.0.0.0``, ``::``, ``""``) and hostnames other than
+    ``localhost`` count as reachable from the network. An IPv4-mapped
+    address (``::ffff:127.0.0.1``, a local client on a dual-stack socket)
+    is judged by its IPv4 form.
+    """
+    if host.lower() == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
+
+
+def lan_exposure_warning(host: str, require_auth: bool) -> str | None:
+    """Banner for a bind that serves logs to the network without auth, else None.
+
+    A warning, not a refusal: existing deployments start the viewer on
+    ``0.0.0.0`` with auth off, and refusing would take their viewer down on
+    the next restart.
+    """
+    if is_loopback_host(host) or require_auth:
+        return None
+    bar = "!" * 72
+    return (
+        f"{bar}\n"
+        f"WARNING: yazbunu is listening on {host!r} with auth OFF.\n"
+        f"Anyone who can reach this port can read every log file.\n"
+        f"Bind to {DEFAULT_HOST} (the default), or add\n"
+        f"  --auth-dir <dir> --require-auth\n"
+        f"{bar}"
+    )
 
 
 def _safe_filename(log_dir: str, filename: str) -> Path | None:
@@ -89,7 +130,7 @@ def create_app(
     *,
     auth_dir: str | None = None,
     require_auth: bool = False,
-    host: str = "0.0.0.0",
+    host: str = DEFAULT_HOST,
     port: int = 9880,
 ) -> web.Application:
     # --- Auth setup ---
@@ -100,6 +141,8 @@ def create_app(
         viewer_url = build_url(host, port, token)
 
     # --- Auth middleware ---
+    # Open = no token needed. Neither may return the token to a remote
+    # client: /health carries none, /auth/qr answers loopback clients only.
     _OPEN_PATHS = frozenset({"/health", "/auth/qr"})
 
     @web.middleware
@@ -215,13 +258,14 @@ def create_app(
         return web.json_response({"lines": result})
 
     async def handle_health(request: web.Request) -> web.Response:
+        # Unauthenticated: liveness only, never the token or the tokened URL.
+        # A process manager on the same host reads the token from
+        # <auth_dir>/auth.json (or opens /auth/qr locally) instead.
         uptime = round(time.monotonic() - _start_time, 1)
         data = {
             "status": "ok",
             "version": __version__,
             "uptime_sec": uptime,
-            "token": token or "",
-            "url": viewer_url or "",
         }
         return web.json_response(data)
 
@@ -349,6 +393,8 @@ def create_app(
         return ws
 
     async def handle_qr(request: web.Request) -> web.Response:
+        if not is_loopback_host(request.remote or ""):
+            return web.json_response({"error": "forbidden"}, status=403)
         url = viewer_url or build_url(host, port, token or "", tls=False)
         html = render_qr_page(url)
         return web.Response(text=html, content_type="text/html")
@@ -375,11 +421,16 @@ def main():
     parser = argparse.ArgumentParser(description="Yazbunu log viewer server")
     parser.add_argument("--log-dir", default="./logs", help="Directory containing .jsonl log files")
     parser.add_argument("--port", type=int, default=9880, help="Port to listen on")
-    parser.add_argument("--host", default="0.0.0.0", help="Host to bind to")
+    parser.add_argument("--host", default=DEFAULT_HOST,
+                        help=f"Host to bind to (default {DEFAULT_HOST}; a non-loopback "
+                             "host without --require-auth exposes the logs)")
     parser.add_argument("--auth-dir", default=None, help="Directory for auth token storage")
     parser.add_argument("--require-auth", action="store_true", help="Require token auth")
     args = parser.parse_args()
 
+    warning = lan_exposure_warning(args.host, args.require_auth)
+    if warning:
+        print(warning, file=sys.stderr, flush=True)
     print(f"Yazbunu server starting on http://{args.host}:{args.port}")
     print(f"Log directory: {os.path.abspath(args.log_dir)}")
     app = create_app(

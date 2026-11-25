@@ -147,19 +147,44 @@ async def test_tail_returns_lines_after_timestamp(client):
 # ─── Task 3: /health endpoint ───────────────────────────────────────────────
 
 @pytest.mark.asyncio
-async def test_health_returns_token_and_url(log_dir, auth_dir, aiohttp_client):
-    """Verify /health response contains expected fields."""
+async def test_health_returns_liveness_fields(log_dir, auth_dir, aiohttp_client):
+    """Verify /health response contains the liveness fields."""
+    from yazbunu import server
     app = create_app(str(log_dir), auth_dir=str(auth_dir), require_auth=True)
     client = await aiohttp_client(app)
     resp = await client.get("/health")
     assert resp.status == 200
     data = await resp.json()
     assert data["status"] == "ok"
-    assert data["version"] == "0.2.0"
+    assert data["version"] == server.__version__
     assert "uptime_sec" in data
     assert isinstance(data["uptime_sec"], float)
-    assert len(data["token"]) > 0
-    assert data["token"] in data["url"]
+
+
+@pytest.mark.asyncio
+async def test_health_never_exposes_token(log_dir, auth_dir, aiohttp_client):
+    """/health is unauthenticated, so it must not carry the token or a tokened URL."""
+    from yazbunu.auth import get_or_create_token
+    token = get_or_create_token(str(auth_dir))
+    app = create_app(str(log_dir), auth_dir=str(auth_dir), require_auth=True)
+    client = await aiohttp_client(app)
+    resp = await client.get("/health")
+    assert resp.status == 200
+    body = await resp.text()
+    assert token not in body
+    data = json.loads(body)
+    assert "token" not in data
+    assert "url" not in data
+
+
+def test_server_version_matches_pyproject():
+    """server.__version__ (reported by /health) tracks the package version."""
+    import re
+    from pathlib import Path
+    from yazbunu import server
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pyproject.read_text(encoding="utf-8"), re.M)
+    assert m and server.__version__ == m.group(1)
 
 
 # ─── Task 7: Auth middleware ─────────────────────────────────────────────────
@@ -191,6 +216,19 @@ async def test_auth_allows_with_bearer_header(log_dir, auth_dir, aiohttp_client)
     client = await aiohttp_client(app)
     resp = await client.get("/api/files", headers={"Authorization": f"Bearer {token}"})
     assert resp.status == 200
+
+
+@pytest.mark.asyncio
+async def test_auth_rejects_non_ascii_token_with_401(auth_client):
+    """A non-ASCII token is a wrong token (401), not a server error."""
+    resp = await auth_client.get("/api/files", params={"token": "çok-gizli"})
+    assert resp.status == 401
+
+
+def test_validate_token_handles_non_ascii():
+    from yazbunu.auth import validate_token
+    assert validate_token("çok-gizli", "abc") is False
+    assert validate_token("çok", "çok") is True
 
 
 @pytest.mark.asyncio
@@ -280,3 +318,79 @@ async def test_qr_page_returns_html_with_url(log_dir, auth_dir, aiohttp_client):
     text = await resp.text()
     assert "text/html" in resp.content_type
     assert token in text
+
+
+@pytest.mark.asyncio
+async def test_qr_page_refused_for_non_loopback_client(log_dir, auth_dir, aiohttp_client):
+    """/auth/qr shows the tokened URL, so only the host machine may open it."""
+    from yazbunu.auth import get_or_create_token
+    token = get_or_create_token(str(auth_dir))
+    app = create_app(str(log_dir), auth_dir=str(auth_dir), require_auth=True)
+
+    @web.middleware
+    async def from_lan(request, handler):
+        return await handler(request.clone(remote="192.168.1.50"))
+
+    app.middlewares.insert(0, from_lan)
+    client = await aiohttp_client(app)
+    resp = await client.get("/auth/qr")
+    assert resp.status == 403
+    assert token not in await resp.text()
+
+
+# ─── Bind safety ────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.5", "localhost", "::1", "::ffff:127.0.0.1"])
+def test_is_loopback_host_true(host):
+    from yazbunu.server import is_loopback_host
+    assert is_loopback_host(host)
+
+
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", "", "192.168.1.10", "example.com"])
+def test_is_loopback_host_false(host):
+    from yazbunu.server import is_loopback_host
+    assert not is_loopback_host(host)
+
+
+def test_create_app_default_host_is_loopback():
+    import inspect
+    assert inspect.signature(create_app).parameters["host"].default == "127.0.0.1"
+
+
+def _run_main(monkeypatch, tmp_path, *argv):
+    """Run server.main() with argv, capturing what web.run_app would bind."""
+    from yazbunu import server
+    calls = []
+    monkeypatch.setattr(server.web, "run_app", lambda app, **kw: calls.append(kw))
+    monkeypatch.setattr(sys, "argv", ["yazbunu-server", "--log-dir", str(tmp_path), *argv])
+    server.main()
+    assert len(calls) == 1, "server must still start"
+    return calls[0]
+
+
+def test_main_binds_loopback_by_default(monkeypatch, tmp_path, capsys):
+    kw = _run_main(monkeypatch, tmp_path)
+    assert kw["host"] == "127.0.0.1"
+    assert "WARNING" not in capsys.readouterr().err
+
+
+def test_main_warns_loudly_on_lan_bind_without_auth(monkeypatch, tmp_path, capsys):
+    """Non-loopback + auth off still starts (live deployments rely on it) but warns."""
+    kw = _run_main(monkeypatch, tmp_path, "--host", "0.0.0.0")
+    assert kw["host"] == "0.0.0.0"
+    err = capsys.readouterr().err
+    assert "WARNING" in err
+    assert "0.0.0.0" in err
+    assert "--require-auth" in err
+
+
+def test_main_warns_on_lan_bind_with_token_not_enforced(monkeypatch, tmp_path, capsys):
+    """--auth-dir alone creates a token but does not enforce it."""
+    _run_main(monkeypatch, tmp_path, "--host", "0.0.0.0", "--auth-dir", str(tmp_path / "a"))
+    assert "WARNING" in capsys.readouterr().err
+
+
+def test_main_quiet_on_lan_bind_with_auth_enforced(monkeypatch, tmp_path, capsys):
+    _run_main(monkeypatch, tmp_path, "--host", "0.0.0.0",
+              "--auth-dir", str(tmp_path / "a"), "--require-auth")
+    assert "WARNING" not in capsys.readouterr().err

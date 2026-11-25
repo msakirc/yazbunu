@@ -23,10 +23,14 @@ def get_or_create_token(auth_dir: str) -> str:
 
 
 def validate_token(request_token: str, expected: str) -> bool:
-    """Constant-time comparison of tokens."""
+    """Constant-time comparison of tokens.
+
+    Compared as UTF-8 bytes: ``compare_digest`` raises on non-ASCII ``str``,
+    which would turn a wrong token into a 500 instead of a 401.
+    """
     if not request_token or not expected:
         return False
-    return secrets.compare_digest(request_token, expected)
+    return secrets.compare_digest(request_token.encode("utf-8"), expected.encode("utf-8"))
 
 
 def build_url(host: str, port: int, token: str, tls: bool = False) -> str:

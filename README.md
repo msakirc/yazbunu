@@ -187,7 +187,7 @@ Your process manager, running on the same machine, can:
 
 ## License
 
-MIT
+[PolyForm Strict License 1.0.0](LICENSE). Individuals may use it for personal, noncommercial purposes, and so may charities, schools, public research bodies and government institutions. **Companies need written permission**, and nobody may change or redistribute it. For a license, [contact me on GitHub](https://github.com/msakirc).
 
 ---
 
@@ -274,4 +274,4 @@ Ayni makinedeki surec yoneticiniz (ornegin Yasar Usta):
 
 ## Lisans
 
-MIT
+[PolyForm Strict License 1.0.0](LICENSE). Kişiler bu paketi kişisel ve ticari olmayan amaçlarla kullanabilir. Hayır kurumları, okullar, kamu araştırma kurumları ve devlet kurumları da kullanabilir. **Şirketlerin yazılı izin alması gerekir.** Kimse kodu değiştiremez ya da başkasına dağıtamaz. İzin için [GitHub üzerinden bana ulaşın](https://github.com/msakirc).
